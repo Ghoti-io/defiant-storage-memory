@@ -29,6 +29,9 @@
 
 #include <ghoti.io/cutil/allocator.h>
 #include <ghoti.io/defiant-storage/defiant-storage.h>
+extern "C" {
+#include "../src/model_internal.h"
+}
 #include <ghoti.io/defiant-storage-memory/defiant-storage-memory.h>
 
 static GDEFSTOR_Result to_port(GDEFSMEMORY_Result rc) {
@@ -44,9 +47,25 @@ static GDEFSTOR_Result to_port(GDEFSMEMORY_Result rc) {
   }
 }
 
+void (*ModelBackendHook)(GDEFSTOR_ModelBackend *) = nullptr;
+
 extern "C" GDEFSTOR_Result ModelOpen(GDEFSTOR_Store ** out,
     const GDEFSTOR_Allocator * alloc) {
-  return to_port(gdefsmemory_store_create(alloc, nullptr, out));
+  if (ModelBackendHook == nullptr) {
+    return to_port(gdefsmemory_store_create(alloc, nullptr, out));
+  }
+  GDEFSTOR_ModelBackend mb;
+  GDEFSTOR_Result rc = gdefsmemory_model_backend(
+      alloc != nullptr ? alloc : gdefsmemory_allocator_default(), &mb);
+  if (rc != GDEFSTOR_OK) {
+    return rc;
+  }
+  ModelBackendHook(&mb);
+  rc = gdefstor_store_open(&mb, alloc, nullptr, out);
+  if (rc != GDEFSTOR_OK) {
+    mb.destroy(mb.ctx);
+  }
+  return rc;
 }
 
 extern "C" void ModelClose(GDEFSTOR_Store * store) {

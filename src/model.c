@@ -1296,6 +1296,48 @@ static GDEFSTOR_Result m_draft_delete(void * ctx, void * txn,
   return GDEFSTOR_ERR_INVALID;
 }
 
+/* ---- what the port checks a write against -------------------------------- */
+
+static GDEFSTOR_Result m_type_list(void * ctx, void * txn, const char * tenant,
+    size_t tenant_len, const GDEFSTOR_ModelVisitor * visitor) {
+  MModel * m = (MModel *)ctx;
+  MTxn * x = (MTxn *)txn;
+  size_t n = 0;
+  const MType * v = types_of(view_tenant(m, x, tenant, tenant_len), x, &n);
+  size_t i;
+  for (i = 0; i < n; i++) {
+    GDEFSTOR_Result rc = visitor->type(visitor->ctx, v[i].name, v[i].name_len,
+        v[i].text, v[i].text_len);
+    if (rc != GDEFSTOR_OK) {
+      return rc;
+    }
+  }
+  return GDEFSTOR_OK;
+}
+
+static GDEFSTOR_Result m_draft_list(void * ctx, void * txn,
+    const char * tenant, size_t tenant_len, const char * type, size_t type_len,
+    const GDEFSTOR_ModelVisitor * visitor) {
+  MModel * m = (MModel *)ctx;
+  MTxn * x = (MTxn *)txn;
+  size_t n = 0;
+  const MDraft * v = drafts_of(view_tenant(m, x, tenant, tenant_len), x, &n);
+  size_t i;
+  for (i = 0; i < n; i++) {
+    GDEFSTOR_ModelDraft d;
+    GDEFSTOR_Result rc;
+    if (!same(v[i].type, v[i].type_len, type, type_len)) {
+      continue;
+    }
+    lend_draft(&v[i], &d);
+    rc = visitor->draft(visitor->ctx, &d);
+    if (rc != GDEFSTOR_OK) {
+      return rc;
+    }
+  }
+  return GDEFSTOR_OK;
+}
+
 /* ---- entities ------------------------------------------------------------ */
 
 static void lend_entity(const MEnt * e, GDEFSTOR_ModelEntity * out) {
@@ -1770,6 +1812,62 @@ static GDEFSTOR_Result m_languages(void * ctx, void * txn, const char * tenant,
     if (v->group == 0 && v->from <= as_of && (v->to == 0 || v->to > as_of)) {
       GDEFSTOR_Result rc = visitor->language(visitor->ctx, row, v->lang,
           v->lang_len);
+      if (rc != GDEFSTOR_OK) {
+        return rc;
+      }
+    }
+  }
+  return GDEFSTOR_OK;
+}
+
+static GDEFSTOR_Result m_reference_values(void * ctx, void * txn,
+    const char * tenant, size_t tenant_len, const GDEFSTOR_Type * type,
+    size_t field, GDEFSTOR_ModelReferenceFn fn, void * fn_ctx) {
+  MModel * m = (MModel *)ctx;
+  MTxn * x = (MTxn *)txn;
+  MTen * t = view_tenant(m, x, tenant, tenant_len);
+  GDEFSTOR_FieldInfo f;
+  const char * name = NULL;
+  size_t name_len = 0;
+  uint64_t row;
+  uint64_t last;
+  uint32_t group;
+  memset(&f, 0, sizeof f);
+  f.size = sizeof f;
+  if (type == NULL || fn == NULL ||
+      gdefstor_type_name(type, &name, &name_len) != GDEFSTOR_OK ||
+      gdefstor_type_field(type, field, &f) != GDEFSTOR_OK ||
+      f.type != GDEFSTOR_FIELD_REFERENCE ||
+      (f.flags & GDEFSTOR_FIELD_PERSONAL) != 0) {
+    return GDEFSTOR_ERR_INVALID;
+  }
+  group = (f.flags & GDEFSTOR_FIELD_MULTIPLE) != 0 ? f.group : f.in_group;
+  /* Rows this transaction made follow the committed ones. */
+  last = x != NULL ? x->next_row - 1 : (t != NULL ? t->nent : 0);
+  for (row = 1; row <= last; row++) {
+    const MEnt * e = ent_view(t, x, row);
+    size_t i;
+    if (e == NULL || !same(e->type, e->type_len, name, name_len)) {
+      continue;
+    }
+    for (i = 0; i < e->ncur; i++) {
+      const MVer * v = &e->cur[i];
+      const GDEFSTOR_Value * val;
+      GDEFSTOR_ModelReference r;
+      GDEFSTOR_Result rc;
+      if (v->group != group || f.column >= v->nvals) {
+        continue;
+      }
+      val = &v->vals[f.column];
+      if (val->type != GDEFSTOR_FIELD_REFERENCE) {
+        continue;
+      }
+      r.public_id = e->pid;
+      r.public_id_len = e->pid_len;
+      r.deleted = e->del;
+      r.value = (const char *)val->bytes;
+      r.value_len = val->len;
+      rc = fn(fn_ctx, &r);
       if (rc != GDEFSTOR_OK) {
         return rc;
       }
@@ -2941,6 +3039,9 @@ GDEFSTOR_Result gdefsmemory_model_backend(const GDEFSMEMORY_Allocator * alloc,
   out->draft_put = m_draft_put;
   out->draft_get = m_draft_get;
   out->draft_delete = m_draft_delete;
+  out->type_list = m_type_list;
+  out->reference_values = m_reference_values;
+  out->draft_list = m_draft_list;
   out->query = m_query;
   out->rebuild = m_rebuild;
   out->dump = m_dump;
