@@ -179,9 +179,9 @@ plant scan-hands-the-oldest-revision src/model.c testModel \
 plant blind-put-keeps-the-old-row src/model.c testModel \
   'ModelBlindPut.PuttingTheRowsBackRebuildsTheBlindIndex' \
   '    if (e->blinds[i].item == b->item && e->blinds[i].from == b->valid_from &&
-        e->blinds[i].field == b->field) {' \
+        e->blinds[i].field == b->field &&' \
   '    if (0 && e->blinds[i].item == b->item &&
-        e->blinds[i].from == b->valid_from && e->blinds[i].field == b->field) {'
+        e->blinds[i].from == b->valid_from && e->blinds[i].field == b->field &&'
 
 # The stale-object plant. A plant's copy starts from the finished build, so the
 # edit has to be compiled into it; this one is made not to be (the object that

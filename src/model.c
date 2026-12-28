@@ -132,6 +132,7 @@ typedef struct MVer {
   uint64_t to;
   GDEFSTOR_Value * vals;
   size_t nvals;
+  uint64_t srev; /* the source revision, 0 but for a translation */
   /* The language of its tree: a column of the row, held in place. */
   char lang[GDEFSTOR_MODEL_MAX_LANGUAGE_BYTES];
   size_t lang_len;
@@ -219,6 +220,9 @@ typedef struct MEnt {
   int64_t created;
   uint64_t revision;
   uint64_t last_item;
+  /* The source language, set once by revision 1. */
+  char source[GDEFSTOR_MODEL_MAX_LANGUAGE_BYTES];
+  size_t source_len;
   MRev * revs;
   size_t nrev;
   size_t caprev;
@@ -283,6 +287,8 @@ static GDEFSTOR_Result ent_copy(const GDEFSMEMORY_Allocator * a,
   c->created = e->created;
   c->revision = e->revision;
   c->last_item = e->last_item;
+  memcpy(c->source, e->source, sizeof c->source);
+  c->source_len = e->source_len;
   c->pub = e->pub;
   c->del = e->del;
   c->type = str_copy(a, e->type, e->type_len);
@@ -1306,6 +1312,8 @@ static void lend_entity(const MEnt * e, GDEFSTOR_ModelEntity * out) {
   out->last_item = e->last_item;
   out->published = e->pub;
   out->deleted = e->del;
+  out->source_language = e->source;
+  out->source_language_len = e->source_len;
 }
 
 static GDEFSTOR_Result visit_ver(const GDEFSTOR_ModelVisitor * v, uint64_t row,
@@ -1322,6 +1330,7 @@ static GDEFSTOR_Result visit_ver(const GDEFSTOR_ModelVisitor * v, uint64_t row,
   i.value_count = x->nvals;
   i.language = x->lang;
   i.language_len = x->lang_len;
+  i.source_revision = x->srev;
   return v->item(v->ctx, row, &i);
 }
 
@@ -1507,6 +1516,7 @@ static GDEFSTOR_Result m_apply(void * ctx, void * txn,
     n.order = in->order;
     n.from = rev;
     n.to = 0;
+    n.srev = in->source_revision;
     n.vals = (GDEFSTOR_Value *)in->values;
     n.nvals = in->value_count;
     if (in->language_len == 0 || in->language_len > sizeof n.lang) {
@@ -1534,7 +1544,9 @@ static GDEFSTOR_Result m_apply(void * ctx, void * txn,
     int indexed = 0;
     /* A blind row indexes a version this same apply writes. */
     for (k = 0; k < a->insert_count; k++) {
-      indexed |= a->inserts[k].item == b->item;
+      indexed |= a->inserts[k].item == b->item &&
+                 same(a->inserts[k].language, a->inserts[k].language_len,
+                     b->language, b->language_len);
     }
     if (!indexed || b->valid_from != rev || b->mac == NULL ||
         (b->subject == NULL && b->subject_len != 0) ||
@@ -1593,6 +1605,13 @@ static GDEFSTOR_Result m_apply(void * ctx, void * txn,
   e->nrev += 1;
   e->revision = rev;
   e->last_item = a->last_item;
+  if (a->source_language_len != 0) {
+    if (e->source_len != 0 || a->source_language_len > sizeof e->source) {
+      return GDEFSTOR_ERR_INTERNAL;
+    }
+    memcpy(e->source, a->source_language, a->source_language_len);
+    e->source_len = a->source_language_len;
+  }
   return GDEFSTOR_OK;
 }
 
@@ -1946,11 +1965,14 @@ static GDEFSTOR_Result m_index_state(void * ctx, const char * tenant,
 
 /* ---- the blind index ---------------------------------------------------- */
 
-/* The valid_to of version (item, from) of @p e: 0 open, UINT64_MAX none. */
-static uint64_t version_to(const MEnt * e, uint64_t item, uint64_t from) {
+/* The valid_to of version (item, from, language) of @p e: 0 open, UINT64_MAX
+ * none. */
+static uint64_t version_to(const MEnt * e, uint64_t item, uint64_t from,
+    const char * lang, size_t lang_len) {
   size_t i;
   for (i = 0; i < e->nver; i++) {
-    if (e->vers[i].item == item && e->vers[i].from == from) {
+    if (e->vers[i].item == item && e->vers[i].from == from &&
+        same(e->vers[i].lang, e->vers[i].lang_len, lang, lang_len)) {
       return e->vers[i].to;
     }
   }
@@ -1988,7 +2010,7 @@ static GDEFSTOR_Result m_blind_history(void * ctx, const char * tenant,
         continue;
       }
       memset(&h, 0, sizeof h);
-      h.valid_to = version_to(e, b->item, b->from);
+      h.valid_to = version_to(e, b->item, b->from, b->lang, b->lang_len);
       if (h.valid_to == UINT64_MAX) {
         return GDEFSTOR_ERR_CORRUPT; /* a blind row with no version */
       }
@@ -2003,6 +2025,8 @@ static GDEFSTOR_Result m_blind_history(void * ctx, const char * tenant,
       h.version = b->version;
       h.language = b->lang;
       h.language_len = b->lang_len;
+      h.source_language = e->source;
+      h.source_language_len = e->source_len;
       rc = fn(fn_ctx, &h);
       if (rc != GDEFSTOR_OK) {
         return rc;
@@ -2051,6 +2075,8 @@ static GDEFSTOR_Result m_subject_lookup(void * ctx, const char * tenant,
         h.valid_to = v->to;
         h.language = v->lang;
         h.language_len = v->lang_len;
+        h.source_language = e->source;
+        h.source_language_len = e->source_len;
         rc = fn(fn_ctx, &h);
         if (rc != GDEFSTOR_OK) {
           return rc;
@@ -2129,7 +2155,8 @@ static GDEFSTOR_Result m_blind_put(void * ctx, void * txn,
     return GDEFSTOR_ERR_INVALID;
   }
   e = ent_view(x->ten, x, row);
-  if (e == NULL || version_to(e, b->item, b->valid_from) == UINT64_MAX) {
+  if (e == NULL || version_to(e, b->item, b->valid_from, b->language,
+                       b->language_len) == UINT64_MAX) {
     return GDEFSTOR_ERR_INTERNAL; /* the port checked the version exists */
   }
   if (row <= x->ten->nent) {
@@ -2140,7 +2167,9 @@ static GDEFSTOR_Result m_blind_put(void * ctx, void * txn,
   }
   for (i = 0; i < e->nblind; i++) {
     if (e->blinds[i].item == b->item && e->blinds[i].from == b->valid_from &&
-        e->blinds[i].field == b->field) {
+        e->blinds[i].field == b->field &&
+        same(e->blinds[i].lang, e->blinds[i].lang_len, b->language,
+            b->language_len)) {
       gcu_allocator_free(m->alloc, e->blinds[i].subject);
     } else {
       e->blinds[kept++] = e->blinds[i];
