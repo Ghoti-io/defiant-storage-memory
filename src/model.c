@@ -1334,10 +1334,12 @@ static GDEFSTOR_Result visit_ver(const GDEFSTOR_ModelVisitor * v, uint64_t row,
   return v->item(v->ctx, row, &i);
 }
 
-/* @p lang_len 0: every language. */
+/* @p lang_len 0: every row. Otherwise that language's rows and the ''
+ * rows, which are every language's. */
 static int in_lang(const char * have, size_t have_len, const char * lang,
     size_t lang_len) {
-  return lang_len == 0 || same(have, have_len, lang, lang_len);
+  return lang_len == 0 || have_len == 0 ||
+         same(have, have_len, lang, lang_len);
 }
 
 static GDEFSTOR_Result visit_blinds(const GDEFSTOR_ModelVisitor * v,
@@ -1519,10 +1521,12 @@ static GDEFSTOR_Result m_apply(void * ctx, void * txn,
     n.srev = in->source_revision;
     n.vals = (GDEFSTOR_Value *)in->values;
     n.nvals = in->value_count;
-    if (in->language_len == 0 || in->language_len > sizeof n.lang) {
+    if (in->language_len > sizeof n.lang) {
       return GDEFSTOR_ERR_INTERNAL;
     }
-    memcpy(n.lang, in->language, in->language_len);
+    if (in->language_len != 0) {
+      memcpy(n.lang, in->language, in->language_len);
+    }
     n.lang_len = in->language_len;
     GROW_OR_OOM(m->alloc, e->vers, e->nver, e->capver);
     GROW_OR_OOM(m->alloc, e->cur, e->ncur, e->capcur);
@@ -1550,7 +1554,7 @@ static GDEFSTOR_Result m_apply(void * ctx, void * txn,
     }
     if (!indexed || b->valid_from != rev || b->mac == NULL ||
         (b->subject == NULL && b->subject_len != 0) ||
-        b->language_len == 0 || b->language_len > sizeof n->lang) {
+        b->language_len > sizeof n->lang) {
       return GDEFSTOR_ERR_INTERNAL;
     }
     GROW_OR_OOM(m->alloc, e->blinds, e->nblind, e->capblind);
@@ -1568,7 +1572,9 @@ static GDEFSTOR_Result m_apply(void * ctx, void * txn,
     memcpy(n->mac, b->mac, GDEFSTOR_BLIND_MAC_BYTES);
     n->key_id = b->key_id;
     n->version = b->version;
-    memcpy(n->lang, b->language, b->language_len);
+    if (b->language_len != 0) {
+      memcpy(n->lang, b->language, b->language_len);
+    }
     n->lang_len = b->language_len;
     e->nblind += 1;
   }
@@ -1733,7 +1739,7 @@ static GDEFSTOR_Result m_items(void * ctx, void * txn, const char * tenant,
   return visit_blinds(visitor, e, lang, lang_len);
 }
 
-/* The languages of the entity's trees: one per root item (group 0), current
+/* The languages of the entity's trees: one per root row (group 0), current
  * or valid at @p as_of. */
 static GDEFSTOR_Result m_languages(void * ctx, void * txn, const char * tenant,
     size_t tenant_len, uint64_t row, uint64_t as_of,
@@ -2150,7 +2156,7 @@ static GDEFSTOR_Result m_blind_put(void * ctx, void * txn,
   GDEFSTOR_Result rc;
   (void)type;
   if (x == NULL || b == NULL || b->mac == NULL ||
-      (b->subject == NULL && b->subject_len != 0) || b->language_len == 0 ||
+      (b->subject == NULL && b->subject_len != 0) ||
       b->language_len > sizeof n->lang) {
     return GDEFSTOR_ERR_INVALID;
   }
@@ -2191,7 +2197,9 @@ static GDEFSTOR_Result m_blind_put(void * ctx, void * txn,
   memcpy(n->mac, b->mac, GDEFSTOR_BLIND_MAC_BYTES);
   n->key_id = b->key_id;
   n->version = b->version;
-  memcpy(n->lang, b->language, b->language_len);
+  if (b->language_len != 0) {
+    memcpy(n->lang, b->language, b->language_len);
+  }
   n->lang_len = b->language_len;
   e->nblind += 1;
   return GDEFSTOR_OK;
