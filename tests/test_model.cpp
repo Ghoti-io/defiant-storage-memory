@@ -80,6 +80,7 @@ GDEFSTOR_Result KeyStoreOpen(const GDEFSTOR_KeyCipher * cipher,
 #include "model.inc"
 namespace model_conformance {
 #include "nested.inc"
+#include "membership.inc"
 } // namespace model_conformance
 #include "keystore.inc"
 
