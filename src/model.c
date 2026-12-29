@@ -1941,6 +1941,15 @@ static GDEFSTOR_Result m_query(void * ctx, const char * tenant,
   return gdefstor_model_scan(plan, m_scan, &s, out);
 }
 
+static GDEFSTOR_Result m_nested_query(void * ctx, const char * tenant,
+    size_t tenant_len, const GDEFSTOR_ModelNestedPlan * plan,
+    GDEFSTOR_ModelNestedHits * out) {
+  MModel * m = (MModel *)ctx;
+  ScanCtx s;
+  s.ten = ten_find(m, tenant, tenant_len);
+  return gdefstor_model_nested_scan(plan, m_scan, &s, out);
+}
+
 static GDEFSTOR_Result m_rebuild(void * ctx, void * txn) {
   MModel * m = (MModel *)ctx;
   MTxn * x = (MTxn *)txn;
@@ -3043,6 +3052,8 @@ GDEFSTOR_Result gdefsmemory_model_backend(const GDEFSMEMORY_Allocator * alloc,
   out->reference_values = m_reference_values;
   out->draft_list = m_draft_list;
   out->query = m_query;
+  out->nested_ctx = m;
+  out->nested_query = m_nested_query;
   out->rebuild = m_rebuild;
   out->dump = m_dump;
   out->index_ctx = m;
