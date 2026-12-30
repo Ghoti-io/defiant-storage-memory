@@ -209,6 +209,51 @@ typedef struct MBlind {
   size_t lang_len;
 } MBlind;
 
+/* One row of a saved language copy: a shared item of its entity. */
+typedef struct MCRow {
+  uint64_t number;
+  uint32_t group;
+  uint64_t item;
+  GDEFSTOR_Value * vals;
+  size_t nvals;
+} MCRow;
+
+static void crow_free(const GDEFSMEMORY_Allocator * a, MCRow * r) {
+  size_t k;
+  for (k = 0; k < r->nvals; k++) {
+    val_free(a, &r->vals[k]);
+  }
+  gcu_allocator_free(a, r->vals);
+  memset(r, 0, sizeof *r);
+}
+
+static GDEFSTOR_Result crow_set(const GDEFSMEMORY_Allocator * a, MCRow * dst,
+    uint64_t number, uint32_t group, uint64_t item,
+    const GDEFSTOR_Value * vals, size_t nvals) {
+  size_t k;
+  memset(dst, 0, sizeof *dst);
+  dst->number = number;
+  dst->group = group;
+  dst->item = item;
+  if (nvals == 0) {
+    return GDEFSTOR_OK;
+  }
+  dst->vals = (GDEFSTOR_Value *)gcu_allocator_calloc(a, nvals,
+      sizeof *dst->vals);
+  if (dst->vals == NULL) {
+    return GDEFSTOR_ERR_OOM;
+  }
+  for (k = 0; k < nvals; k++) {
+    if (val_copy(a, &dst->vals[k], &vals[k]) != GDEFSTOR_OK) {
+      dst->nvals = k;
+      crow_free(a, dst);
+      return GDEFSTOR_ERR_OOM;
+    }
+  }
+  dst->nvals = nvals;
+  return GDEFSTOR_OK;
+}
+
 typedef struct MEnt {
   uint64_t row;
   char * type;
@@ -238,6 +283,9 @@ typedef struct MEnt {
   MBlind * blinds; /* the blind table's rows of this entity: never derived */
   size_t nblind;
   size_t capblind;
+  MCRow * crows; /* this entity's rows of every saved language copy */
+  size_t ncrow;
+  size_t capcrow;
   int pub;     /* derived: the newest state */
   int del;
 } MEnt;
@@ -266,6 +314,10 @@ static void ent_free(const GDEFSMEMORY_Allocator * a, MEnt * e) {
     gcu_allocator_free(a, e->blinds[i].subject);
   }
   gcu_allocator_free(a, e->blinds);
+  for (i = 0; i < e->ncrow; i++) {
+    crow_free(a, &e->crows[i]);
+  }
+  gcu_allocator_free(a, e->crows);
   gcu_allocator_free(a, e->revs);
   gcu_allocator_free(a, e->sts);
   gcu_allocator_free(a, e->vers);
@@ -388,6 +440,23 @@ static GDEFSTOR_Result ent_copy(const GDEFSMEMORY_Allocator * a,
       }
     }
   }
+  if (e->ncrow > 0) {
+    c->crows = (MCRow *)gcu_allocator_calloc(a, e->ncrow, sizeof *c->crows);
+    if (c->crows == NULL) {
+      ent_free(a, c);
+      return GDEFSTOR_ERR_OOM;
+    }
+    c->capcrow = e->ncrow;
+    for (i = 0; i < e->ncrow; i++) {
+      const MCRow * r = &e->crows[i];
+      if (crow_set(a, &c->crows[i], r->number, r->group, r->item, r->vals,
+              r->nvals) != GDEFSTOR_OK) {
+        ent_free(a, c);
+        return GDEFSTOR_ERR_OOM;
+      }
+      c->ncrow = i + 1;
+    }
+  }
   *out = c;
   return GDEFSTOR_OK;
 }
@@ -492,7 +561,186 @@ typedef struct MOb {
   int parked;
 } MOb;
 
+/* A tenant's catalog of saved language copies. Its strings are owned. */
+typedef struct MCTag {
+  char * type;
+  size_t type_len;
+  char * lang;
+  size_t lang_len;
+  int translated;
+  int source;
+} MCTag;
+
+typedef struct MCCopy {
+  char * type;
+  size_t type_len;
+  uint64_t number;
+  char * chain;
+  size_t chain_len;
+  char * fields;
+  size_t fields_len;
+  uint64_t cursor;
+  int ready;
+  int dropped;
+} MCCopy;
+
+typedef struct MCat {
+  GDEFSTOR_ModelText * wanted;
+  size_t nwanted;
+  MCTag * tags;
+  size_t ntag;
+  size_t captag;
+  MCCopy * copies;
+  size_t ncopy;
+  size_t capcopy;
+  uint64_t last_number;
+} MCat;
+
+static void cat_free(const GDEFSMEMORY_Allocator * a, MCat * c) {
+  size_t i;
+  if (c == NULL) {
+    return;
+  }
+  for (i = 0; i < c->nwanted; i++) {
+    gcu_allocator_free(a, (void *)c->wanted[i].text);
+  }
+  gcu_allocator_free(a, c->wanted);
+  for (i = 0; i < c->ntag; i++) {
+    gcu_allocator_free(a, c->tags[i].type);
+    gcu_allocator_free(a, c->tags[i].lang);
+  }
+  gcu_allocator_free(a, c->tags);
+  for (i = 0; i < c->ncopy; i++) {
+    gcu_allocator_free(a, c->copies[i].type);
+    gcu_allocator_free(a, c->copies[i].chain);
+    gcu_allocator_free(a, c->copies[i].fields);
+  }
+  gcu_allocator_free(a, c->copies);
+  gcu_allocator_free(a, c);
+}
+
+static GDEFSTOR_Result cat_wanted(const GDEFSMEMORY_Allocator * a, MCat * c,
+    const GDEFSTOR_ModelText * chains, size_t count) {
+  GDEFSTOR_ModelText * next = NULL;
+  size_t i;
+  if (count > 0) {
+    next = (GDEFSTOR_ModelText *)gcu_allocator_calloc(a, count, sizeof *next);
+    if (next == NULL) {
+      return GDEFSTOR_ERR_OOM;
+    }
+  }
+  for (i = 0; i < count; i++) {
+    next[i].text = str_copy(a, chains[i].text, chains[i].len);
+    next[i].len = chains[i].len;
+    if (next[i].text == NULL) {
+      while (i > 0) {
+        gcu_allocator_free(a, (void *)next[--i].text);
+      }
+      gcu_allocator_free(a, next);
+      return GDEFSTOR_ERR_OOM;
+    }
+  }
+  for (i = 0; i < c->nwanted; i++) {
+    gcu_allocator_free(a, (void *)c->wanted[i].text);
+  }
+  gcu_allocator_free(a, c->wanted);
+  c->wanted = next;
+  c->nwanted = count;
+  return GDEFSTOR_OK;
+}
+
+static MCTag * cat_tag_find(MCat * c, const char * type, size_t type_len,
+    const char * lang, size_t lang_len) {
+  size_t i;
+  for (i = 0; i < c->ntag; i++) {
+    if (same(c->tags[i].type, c->tags[i].type_len, type, type_len) &&
+        same(c->tags[i].lang, c->tags[i].lang_len, lang, lang_len)) {
+      return &c->tags[i];
+    }
+  }
+  return NULL;
+}
+
+static GDEFSTOR_Result cat_tag(const GDEFSMEMORY_Allocator * a, MCat * c,
+    const char * type, size_t type_len, const char * lang, size_t lang_len,
+    int translated, int source) {
+  MCTag * t = cat_tag_find(c, type, type_len, lang, lang_len);
+  if (t == NULL) {
+    GROW_OR_OOM(a, c->tags, c->ntag, c->captag);
+    t = &c->tags[c->ntag];
+    memset(t, 0, sizeof *t);
+    t->type = str_copy(a, type, type_len);
+    t->lang = str_copy(a, lang, lang_len);
+    if (t->type == NULL || t->lang == NULL) {
+      gcu_allocator_free(a, t->type);
+      gcu_allocator_free(a, t->lang);
+      return GDEFSTOR_ERR_OOM;
+    }
+    t->type_len = type_len;
+    t->lang_len = lang_len;
+    c->ntag += 1;
+  }
+  t->translated = t->translated || translated;
+  t->source = t->source || source;
+  return GDEFSTOR_OK;
+}
+
+static MCCopy * cat_copy_find(MCat * c, const char * type, size_t type_len,
+    uint64_t number) {
+  size_t i;
+  for (i = 0; c != NULL && i < c->ncopy; i++) {
+    if (c->copies[i].number == number &&
+        same(c->copies[i].type, c->copies[i].type_len, type, type_len)) {
+      return &c->copies[i];
+    }
+  }
+  return NULL;
+}
+
+static GDEFSTOR_Result cat_put(const GDEFSMEMORY_Allocator * a, MCat * c,
+    const GDEFSTOR_ModelCopy * copy) {
+  MCCopy * o = cat_copy_find(c, copy->type, copy->type_len, copy->number);
+  if (o == NULL) {
+    GROW_OR_OOM(a, c->copies, c->ncopy, c->capcopy);
+    o = &c->copies[c->ncopy];
+    memset(o, 0, sizeof *o);
+    o->type = str_copy(a, copy->type, copy->type_len);
+    o->chain = str_copy(a, copy->chain, copy->chain_len);
+    o->fields = str_copy(a, copy->fields, copy->fields_len);
+    if (o->type == NULL || o->chain == NULL || o->fields == NULL) {
+      gcu_allocator_free(a, o->type);
+      gcu_allocator_free(a, o->chain);
+      gcu_allocator_free(a, o->fields);
+      return GDEFSTOR_ERR_OOM;
+    }
+    o->type_len = copy->type_len;
+    o->chain_len = copy->chain_len;
+    o->fields_len = copy->fields_len;
+    o->number = copy->number;
+    c->ncopy += 1;
+  }
+  o->cursor = copy->cursor;
+  o->ready = copy->ready;
+  o->dropped = copy->dropped;
+  return GDEFSTOR_OK;
+}
+
+static void cat_lend(const MCCopy * c, GDEFSTOR_ModelCopy * out) {
+  memset(out, 0, sizeof *out);
+  out->type = c->type;
+  out->type_len = c->type_len;
+  out->number = c->number;
+  out->chain = c->chain;
+  out->chain_len = c->chain_len;
+  out->fields = c->fields;
+  out->fields_len = c->fields_len;
+  out->cursor = c->cursor;
+  out->ready = c->ready;
+  out->dropped = c->dropped;
+}
+
 typedef struct MTen {
+  MCat * cat; /* saved language copies; NULL while there is none */
   char * name;
   size_t name_len;
   /* Records, counters and the outbox: truth, which rebuild never touches. */
@@ -554,6 +802,7 @@ typedef struct MTxn {
   size_t nob;
   size_t capob;
   int obs_copied;
+  MCat * cat; /* a copy of the catalog, once written */
   struct MTxn * next;
 } MTxn;
 
@@ -783,6 +1032,7 @@ static void ten_free(const GDEFSMEMORY_Allocator * a, MTen * t) {
   cnts_free(a, t->cnts, t->ncnt);
   cnts_free(a, t->floors, t->nfloor);
   obs_free(a, t->obs, t->nob);
+  cat_free(a, t->cat);
   gcu_allocator_free(a, t->slots);
   gcu_allocator_free(a, t->name);
   gcu_allocator_free(a, t);
@@ -805,6 +1055,7 @@ static void txn_free(const GDEFSMEMORY_Allocator * a, MTxn * x) {
   if (x->obs_copied) {
     obs_free(a, x->obs, x->nob);
   }
+  cat_free(a, x->cat);
   gcu_allocator_free(a, x);
 }
 
@@ -1035,6 +1286,11 @@ static GDEFSTOR_Result m_commit(void * ctx, void * txn) {
   }
   if (x->restored > t->commit_seq) {
     t->commit_seq = x->restored;
+  }
+  if (x->cat != NULL) {
+    cat_free(m->alloc, t->cat);
+    t->cat = x->cat;
+    x->cat = NULL;
   }
   sys_apply(m->alloc, t, x);
   txn_unlink(m, x);
@@ -1950,6 +2206,292 @@ static GDEFSTOR_Result m_nested_query(void * ctx, const char * tenant,
   return gdefstor_model_nested_scan(plan, m_scan, &s, out);
 }
 
+/* ---- saved language copies ----------------------------------------------- */
+
+/* The transaction's own catalog, made on first write. */
+static GDEFSTOR_Result cat_touch(MModel * m, MTxn * x, MCat ** out) {
+  if (x->cat == NULL) {
+    const MCat * from = x->ten->cat;
+    MCat * c = (MCat *)gcu_allocator_calloc(m->alloc, 1, sizeof *c);
+    GDEFSTOR_Result rc = c == NULL ? GDEFSTOR_ERR_OOM : GDEFSTOR_OK;
+    size_t i;
+    if (rc == GDEFSTOR_OK && from != NULL) {
+      c->last_number = from->last_number;
+      rc = cat_wanted(m->alloc, c, from->wanted, from->nwanted);
+      for (i = 0; rc == GDEFSTOR_OK && i < from->ntag; i++) {
+        const MCTag * t = &from->tags[i];
+        rc = cat_tag(m->alloc, c, t->type, t->type_len, t->lang, t->lang_len,
+            t->translated, t->source);
+      }
+      for (i = 0; rc == GDEFSTOR_OK && i < from->ncopy; i++) {
+        GDEFSTOR_ModelCopy copy;
+        cat_lend(&from->copies[i], &copy);
+        rc = cat_put(m->alloc, c, &copy);
+      }
+    }
+    if (rc != GDEFSTOR_OK) {
+      cat_free(m->alloc, c);
+      return rc;
+    }
+    x->cat = c;
+  }
+  *out = x->cat;
+  return GDEFSTOR_OK;
+}
+
+static GDEFSTOR_Result m_copy_load(void * ctx, void * txn,
+    const char * tenant, size_t tenant_len, const char * type,
+    size_t type_len, const GDEFSTOR_ModelCopyVisitor * v) {
+  MModel * m = (MModel *)ctx;
+  MTxn * x = (MTxn *)txn;
+  MTen * t = view_tenant(m, x, tenant, tenant_len);
+  const MCat * c = x != NULL && x->cat != NULL ? x->cat
+                   : (t == NULL ? NULL : t->cat);
+  GDEFSTOR_Result rc = GDEFSTOR_OK;
+  size_t i;
+  if (c == NULL) {
+    return GDEFSTOR_OK;
+  }
+  for (i = 0; rc == GDEFSTOR_OK && i < c->nwanted; i++) {
+    rc = v->wanted(v->ctx, c->wanted[i].text, c->wanted[i].len);
+  }
+  for (i = 0; rc == GDEFSTOR_OK && i < c->ntag; i++) {
+    const MCTag * g = &c->tags[i];
+    GDEFSTOR_ModelCopyTag tag;
+    if (type_len != 0 && !same(g->type, g->type_len, type, type_len)) {
+      continue;
+    }
+    memset(&tag, 0, sizeof tag);
+    tag.language = g->lang;
+    tag.language_len = g->lang_len;
+    tag.translated = g->translated;
+    tag.source = g->source;
+    rc = v->tag(v->ctx, g->type, g->type_len, &tag);
+  }
+  for (i = 0; rc == GDEFSTOR_OK && i < c->ncopy; i++) {
+    GDEFSTOR_ModelCopy copy;
+    if (type_len != 0 &&
+        !same(c->copies[i].type, c->copies[i].type_len, type, type_len)) {
+      continue;
+    }
+    cat_lend(&c->copies[i], &copy);
+    rc = v->copy(v->ctx, &copy);
+  }
+  return rc;
+}
+
+static GDEFSTOR_Result m_copy_want(void * ctx, void * txn,
+    const GDEFSTOR_ModelText * chains, size_t count) {
+  MModel * m = (MModel *)ctx;
+  MCat * c = NULL;
+  GDEFSTOR_Result rc = cat_touch(m, (MTxn *)txn, &c);
+  return rc == GDEFSTOR_OK ? cat_wanted(m->alloc, c, chains, count) : rc;
+}
+
+static GDEFSTOR_Result m_copy_tag(void * ctx, void * txn, const char * type,
+    size_t type_len, const GDEFSTOR_ModelCopyTag * tag) {
+  MModel * m = (MModel *)ctx;
+  MCat * c = NULL;
+  GDEFSTOR_Result rc = cat_touch(m, (MTxn *)txn, &c);
+  return rc == GDEFSTOR_OK
+             ? cat_tag(m->alloc, c, type, type_len, tag->language,
+                   tag->language_len, tag->translated, tag->source)
+             : rc;
+}
+
+static GDEFSTOR_Result m_copy_number(void * ctx, void * txn,
+    uint64_t * out_number) {
+  MCat * c = NULL;
+  GDEFSTOR_Result rc = cat_touch((MModel *)ctx, (MTxn *)txn, &c);
+  if (rc == GDEFSTOR_OK) {
+    *out_number = ++c->last_number;
+  }
+  return rc;
+}
+
+static GDEFSTOR_Result m_copy_put(void * ctx, void * txn,
+    const GDEFSTOR_ModelCopy * copy) {
+  MModel * m = (MModel *)ctx;
+  MCat * c = NULL;
+  GDEFSTOR_Result rc = cat_touch(m, (MTxn *)txn, &c);
+  return rc == GDEFSTOR_OK ? cat_put(m->alloc, c, copy) : rc;
+}
+
+static GDEFSTOR_Result m_copy_remove(void * ctx, void * txn,
+    const char * type, size_t type_len, uint64_t number) {
+  MModel * m = (MModel *)ctx;
+  MCat * c = NULL;
+  MCCopy * o;
+  GDEFSTOR_Result rc = cat_touch(m, (MTxn *)txn, &c);
+  if (rc != GDEFSTOR_OK) {
+    return rc;
+  }
+  o = cat_copy_find(c, type, type_len, number);
+  if (o != NULL) {
+    gcu_allocator_free(m->alloc, o->type);
+    gcu_allocator_free(m->alloc, o->chain);
+    gcu_allocator_free(m->alloc, o->fields);
+    *o = c->copies[--c->ncopy];
+  }
+  return GDEFSTOR_OK;
+}
+
+/* The highest row the transaction sees. */
+static uint64_t last_row(const MTxn * x) {
+  uint64_t n = x->ten->nent;
+  size_t i;
+  for (i = 0; i < x->ntouch; i++) {
+    if (x->touched[i]->row > n) {
+      n = x->touched[i]->row;
+    }
+  }
+  return n;
+}
+
+static GDEFSTOR_Result m_copy_records(void * ctx, void * txn,
+    const char * type, size_t type_len, uint64_t after, size_t max,
+    const GDEFSTOR_ModelVisitor * v) {
+  MTxn * x = (MTxn *)txn;
+  uint64_t row;
+  uint64_t end = last_row(x);
+  size_t n = 0;
+  (void)ctx;
+  for (row = after + 1; row <= end && n < max; row++) {
+    const MEnt * e = ent_view(x->ten, x, row);
+    GDEFSTOR_ModelEntity out;
+    GDEFSTOR_Result rc;
+    if (e == NULL || e->revision == 0 ||
+        !same(e->type, e->type_len, type, type_len)) {
+      continue;
+    }
+    lend_entity(e, &out);
+    rc = v->entity(v->ctx, &out);
+    if (rc != GDEFSTOR_OK) {
+      return rc;
+    }
+    n += 1;
+  }
+  return GDEFSTOR_OK;
+}
+
+/* Take the rows of the copies @p numbers out of @p e. */
+static void crows_remove(const GDEFSMEMORY_Allocator * a, MEnt * e,
+    const uint64_t * numbers, size_t count) {
+  size_t i;
+  size_t k;
+  size_t n = 0;
+  for (i = 0; i < e->ncrow; i++) {
+    for (k = 0; k < count && numbers[k] != e->crows[i].number; k++) {
+    }
+    if (k < count) {
+      crow_free(a, &e->crows[i]);
+    } else {
+      e->crows[n++] = e->crows[i];
+    }
+  }
+  e->ncrow = n;
+}
+
+static GDEFSTOR_Result m_copy_write(void * ctx, void * txn,
+    const GDEFSTOR_Type * type, uint64_t row, const uint64_t * numbers,
+    size_t number_count, const GDEFSTOR_ModelCopyRow * rows,
+    size_t row_count) {
+  MModel * m = (MModel *)ctx;
+  MEnt * e = NULL;
+  size_t i;
+  GDEFSTOR_Result rc = ent_touch(m, (MTxn *)txn, row, &e);
+  if (rc != GDEFSTOR_OK) {
+    return rc;
+  }
+  (void)type;
+  crows_remove(m->alloc, e, numbers, number_count);
+  for (i = 0; i < row_count; i++) {
+    GROW_OR_OOM(m->alloc, e->crows, e->ncrow, e->capcrow);
+    rc = crow_set(m->alloc, &e->crows[e->ncrow], rows[i].number,
+        rows[i].group, rows[i].item, rows[i].values, rows[i].value_count);
+    if (rc != GDEFSTOR_OK) {
+      return rc;
+    }
+    e->ncrow += 1;
+  }
+  return GDEFSTOR_OK;
+}
+
+static GDEFSTOR_Result m_copy_purge(void * ctx, void * txn,
+    const GDEFSTOR_Type * type, uint64_t number, size_t max,
+    size_t * out_purged, int * out_more) {
+  MModel * m = (MModel *)ctx;
+  MTxn * x = (MTxn *)txn;
+  uint64_t row;
+  uint64_t end = last_row(x);
+  (void)type;
+  *out_purged = 0;
+  *out_more = 0;
+  for (row = 1; row <= end; row++) {
+    MEnt * e = ent_view(x->ten, x, row);
+    size_t i;
+    GDEFSTOR_Result rc;
+    for (i = 0; e != NULL && i < e->ncrow && e->crows[i].number != number;
+        i++) {
+    }
+    if (e == NULL || i == e->ncrow) {
+      continue;
+    }
+    if (*out_purged == max) {
+      *out_more = 1;
+      return GDEFSTOR_OK;
+    }
+    rc = ent_touch(m, x, row, &e);
+    if (rc != GDEFSTOR_OK) {
+      return rc;
+    }
+    crows_remove(m->alloc, e, &number, 1);
+    *out_purged += 1;
+  }
+  return GDEFSTOR_OK;
+}
+
+/* The catalog's languages again, from the revision rows. */
+static GDEFSTOR_Result cat_recompute(MModel * m, MTxn * x) {
+  MCat * c = NULL;
+  uint64_t row;
+  uint64_t end = last_row(x);
+  size_t i;
+  GDEFSTOR_Result rc = cat_touch(m, x, &c);
+  if (rc != GDEFSTOR_OK) {
+    return rc;
+  }
+  for (i = 0; i < c->ntag; i++) {
+    gcu_allocator_free(m->alloc, c->tags[i].type);
+    gcu_allocator_free(m->alloc, c->tags[i].lang);
+  }
+  c->ntag = 0;
+  for (row = 1; rc == GDEFSTOR_OK && row <= end; row++) {
+    const MEnt * e = ent_view(x->ten, x, row);
+    size_t r;
+    if (e == NULL || e->revision == 0) {
+      continue;
+    }
+    rc = cat_tag(m->alloc, c, e->type, e->type_len, e->source, e->source_len,
+        0, 1);
+    for (r = 0; rc == GDEFSTOR_OK && r < e->nrev; r++) {
+      size_t at = 0;
+      size_t k;
+      for (k = 0; rc == GDEFSTOR_OK && k <= e->revs[r].langs_len; k++) {
+        if (k == e->revs[r].langs_len || e->revs[r].langs[k] == ',') {
+          if (k > at && !same(e->revs[r].langs + at, k - at, e->source,
+                            e->source_len)) {
+            rc = cat_tag(m->alloc, c, e->type, e->type_len,
+                e->revs[r].langs + at, k - at, 1, 0);
+          }
+          at = k + 1;
+        }
+      }
+    }
+  }
+  return rc;
+}
+
 static GDEFSTOR_Result m_rebuild(void * ctx, void * txn) {
   MModel * m = (MModel *)ctx;
   MTxn * x = (MTxn *)txn;
@@ -1975,6 +2517,12 @@ static GDEFSTOR_Result m_rebuild(void * ctx, void * txn) {
       return rc;
     }
   }
+  {
+    GDEFSTOR_Result rc = cat_recompute(m, x);
+    if (rc != GDEFSTOR_OK) {
+      return rc;
+    }
+  }
   /* The public-id lookup covers committed rows only, and is derived from
    * them; rows this transaction made are found through it until commit. */
   return slots_build(m->alloc, x->ten);
@@ -1989,6 +2537,41 @@ static GDEFSTOR_Result m_dump(void * ctx, const char * tenant,
   MTen * t = ten_find(m, tenant, tenant_len);
   size_t i;
   if (t == NULL) {
+    return GDEFSTOR_OK;
+  }
+  if (which == GDEFSTOR_MODEL_COPIES) {
+    const MCat * c = t->cat;
+    size_t j;
+    for (j = 0; c != NULL && j < c->ncopy; j++) {
+      GDEFSTOR_ModelCopy copy;
+      GDEFSTOR_Result rc;
+      if (c->copies[j].dropped) {
+        continue;
+      }
+      cat_lend(&c->copies[j], &copy);
+      rc = visitor->copy(visitor->ctx, &copy);
+      for (i = 0; rc == GDEFSTOR_OK && i < t->nent; i++) {
+        const MEnt * e = t->ents[i];
+        size_t k;
+        for (k = 0; rc == GDEFSTOR_OK && k < e->ncrow; k++) {
+          GDEFSTOR_ModelCopyRow r;
+          if (e->crows[k].number != copy.number ||
+              !same(e->type, e->type_len, copy.type, copy.type_len)) {
+            continue;
+          }
+          memset(&r, 0, sizeof r);
+          r.number = copy.number;
+          r.group = e->crows[k].group;
+          r.item = e->crows[k].item;
+          r.values = e->crows[k].vals;
+          r.value_count = e->crows[k].nvals;
+          rc = visitor->copy_row(visitor->ctx, &copy, e->row, &r);
+        }
+      }
+      if (rc != GDEFSTOR_OK) {
+        return rc;
+      }
+    }
     return GDEFSTOR_OK;
   }
   if (which == GDEFSTOR_MODEL_TRUTH) {
@@ -3081,5 +3664,15 @@ GDEFSTOR_Result gdefsmemory_model_backend(const GDEFSMEMORY_Allocator * alloc,
   out->restore_counter = m_restore_counter;
   out->restore_outbox = m_restore_outbox;
   out->blind_put = m_blind_put;
+  out->copy_ctx = m;
+  out->copy_load = m_copy_load;
+  out->copy_want = m_copy_want;
+  out->copy_tag = m_copy_tag;
+  out->copy_number = m_copy_number;
+  out->copy_put = m_copy_put;
+  out->copy_remove = m_copy_remove;
+  out->copy_records = m_copy_records;
+  out->copy_write = m_copy_write;
+  out->copy_purge = m_copy_purge;
   return GDEFSTOR_OK;
 }
