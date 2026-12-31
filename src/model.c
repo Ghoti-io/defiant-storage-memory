@@ -3263,6 +3263,19 @@ static GDEFSTOR_Result m_counter_get(void * ctx, const char * tenant,
   return GDEFSTOR_OK;
 }
 
+static GDEFSTOR_Result m_counter_get_many(void * ctx, const char * tenant,
+    size_t tenant_len, int kind, const char * const * names,
+    const size_t * name_lens, size_t count, uint64_t * out_values) {
+  MModel * m = (MModel *)ctx;
+  MTen * t = ten_find(m, tenant, tenant_len);
+  size_t i;
+  for (i = 0; t != NULL && i < count; i++) {
+    const MCnt * c = cnt_find(t->cnts, t->ncnt, kind, names[i], name_lens[i]);
+    out_values[i] = c == NULL ? 0 : c->value;
+  }
+  return GDEFSTOR_OK;
+}
+
 static GDEFSTOR_Result ob_copy(const GDEFSMEMORY_Allocator * a, MOb * dst,
     const MOb * src) {
   MOb n = *src;
@@ -3652,6 +3665,7 @@ GDEFSTOR_Result gdefsmemory_model_backend(const GDEFSMEMORY_Allocator * alloc,
   out->record_list = m_record_list;
   out->counter_next = m_counter_next;
   out->counter_get = m_counter_get;
+  out->counter_get_many = m_counter_get_many;
   out->outbox_insert = m_outbox_insert;
   out->outbox_claim = m_outbox_claim;
   out->outbox_delete = m_outbox_delete;
