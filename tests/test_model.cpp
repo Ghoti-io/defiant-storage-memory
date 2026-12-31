@@ -79,6 +79,8 @@ GDEFSTOR_Result KeyStoreOpen(const GDEFSTOR_KeyCipher * cipher,
 
 #include "model.inc"
 namespace model_conformance {
+/* No statement, so no length to pass. */
+const int kNestedSweepLimited = 0;
 #include "nested.inc"
 #include "membership.inc"
 } // namespace model_conformance
